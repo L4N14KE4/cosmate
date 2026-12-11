@@ -466,15 +466,16 @@ const running = new Set<string>();
 type Fmt = 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub' | 'zip';
 async function downloadVod(fmt: Fmt, cmid?: string, onCues?: (c: Cue[]) => void) {
   const href = cmid ? new URL(`/mod/vod/view.php?id=${cmid}`, location.origin).href : location.href;
-  const stt = FULL && (fmt === 'txt' || fmt === 'srt' || fmt === 'sub'); // 받아쓰기를 쓰는 형식
+  // 받아쓰기를 쓰는 형식. 스토어용에서 Groq 코드가 빠지도록 아래 if에는 FULL을 직접 적음(변수로는 esbuild가 못 지움).
+  const stt = fmt === 'txt' || fmt === 'srt' || fmt === 'sub';
   const job = `${stt ? 'cues' : fmt}:${subKey(href)}`;
   if (running.has(job)) return void toast(stt ? '이 강의는 이미 받아쓰는 중입니다.' : '이 강의는 이미 받는 중입니다.', 'warning');
   if (!(await notice('vod', '강의 다운로드 안내', VOD_NOTICE))) return;
   const every = fmt === 'zip' ? await askEvery() : 0;
   if (fmt === 'zip' && !every) return;
-  const saved = stt ? await loadCues(subKey(href)) : undefined;
+  const saved = FULL && stt ? await loadCues(subKey(href)) : undefined;
   let key = '';
-  if (stt && !saved) {
+  if (FULL && stt && !saved) {
     if (!(await notice('groq', '강의 스크립트 안내', GROQ_NOTICE))) return;
     key = ((await chrome.storage.local.get('groqKey')).groqKey as string) || (await askGroqKey()) || '';
     if (!key) return;
@@ -526,7 +527,7 @@ async function downloadVod(fmt: Fmt, cmid?: string, onCues?: (c: Cue[]) => void)
       save([zip(shots)], 'application/zip', `${name} 장면 ${every}초.zip`);
       return true;
     }
-    if (stt) { // 스크립트·자막
+    if (FULL && stt) { // 스크립트·자막
       const cues = saved ?? await toCues(urls, seconds, key, ctl.signal, progress, wait, onCues);
       if (!saved) await chrome.storage.local.set({ [subKey(href)]: cues.map(c => [+c.start.toFixed(2), +c.end.toFixed(2), c.text]) });
       if (fmt === 'sub') {
