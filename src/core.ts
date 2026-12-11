@@ -126,11 +126,10 @@ export function toast(msg: string, type = 'guide', ms = 4000, onCancel?: (b: HTM
   if (!box) {
     box = document.createElement('div');
     box.className = 'toast-container csms-toast-container cmx-toasts';
-    document.body.append(box);
-  }
-  if (box.classList.contains('cmx-toasts')) {
-    const bar = document.querySelector('#pw-header')?.getBoundingClientRect();
-    box.style.cssText = `position: fixed; top: ${bar?.bottom ?? 0}px; left: ${bar?.left ?? 0}px; width: ${bar?.width ?? innerWidth}px;`;
+    // 고정된 상단 바 안에 붙여서 창 크기나 사이드바가 바뀌어도 바 바로 아래를 따라가게 함.
+    const bar = document.querySelector('#pw-header');
+    box.style.cssText = `position: ${bar ? 'absolute' : 'fixed'}; top: ${bar ? '100%' : '0'}; left: 0; right: 0;`;
+    (bar ?? document.body).append(box);
   }
   const t = document.createElement('div');
   t.className = `toast csms-toast csms-toast-${type} csms-toast-slide-down show cmx-toast`;
