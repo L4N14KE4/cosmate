@@ -29,9 +29,11 @@ async function segmentUrls(doc = document) {
     text = await (await fetch(url)).text();
   }
   const lines = text.split('\n').map(l => l.trim());
+  const durs = lines.filter(l => l.startsWith('#EXTINF:')).map(l => parseFloat(l.slice(8))); // 조각마다 길이(초)
   return {
     urls: lines.filter(l => l && !l.startsWith('#')).map(l => new URL(l, url).href),
-    seconds: lines.reduce((s, l) => s + Number(/^#EXTINF:([\d.]+)/.exec(l)?.[1] ?? 0), 0),
+    durs,
+    seconds: durs.reduce((a, b) => a + b, 0),
   };
 }
 
@@ -164,6 +166,126 @@ async function toMp3(urls: string[], seconds: number, signal: AbortSignal, onPro
   });
   parts.push(new Blob([enc.flush()]));
   return parts;
+}
+
+// 장면 캡처: every초마다 한 장씩 JPEG로 뜸. 그 시각이 든 조각만 받아 조각마다 MP4로 바꾸고, 보이지 않는
+// video에서 그 시각으로 옮겨 그림. 영상 전체를 받지 않으므로 간격이 조각 길이보다 길면 그만큼 빨라짐.
+async function toShots(urls: string[], durs: number[], every: number, signal: AbortSignal, onProgress: (f: number) => void) {
+  const want = new Map<number, [number, number][]>(); // 조각 번호 → [강의 시각, 조각 안 시각]
+  let from = 0;
+  durs.forEach((d, i) => {
+    for (let t = Math.ceil(from / every) * every; t < from + d; t += every) want.set(i, [...(want.get(i) ?? []), [t, t - from]]);
+    from += d;
+  });
+  const idx = [...want.keys()];
+  const video = document.createElement('video');
+  video.muted = true;
+  video.preload = 'auto';
+  const canvas = document.createElement('canvas');
+  const until = (ev: string) => new Promise((ok, fail) => {
+    video.addEventListener(ev, ok, { once: true });
+    video.onerror = () => fail(new Error('영상 장면을 읽지 못했습니다.'));
+  });
+  const shots: [string, Uint8Array<ArrayBuffer>][] = [];
+  let k = 0;
+  try {
+    for await (const seg of segments(idx.map(i => urls[i]), signal)) {
+      const parts: BlobPart[] = [];
+      const tm = new muxjs.mp4.Transmuxer(); // 조각마다 새로 만들어 조각 시작이 0초가 되게 함
+      tm.on('data', (o: { initSegment: Uint8Array<ArrayBuffer>; data: Uint8Array<ArrayBuffer> }) => parts.push(o.initSegment, o.data));
+      tm.push(seg);
+      tm.flush();
+      URL.revokeObjectURL(video.src);
+      video.src = URL.createObjectURL(new Blob(parts, { type: 'video/mp4' }));
+      await until('loadedmetadata');
+      for (const [t, off] of want.get(idx[k])!) {
+        video.currentTime = off;
+        await until('seeked');
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext('2d')!.drawImage(video, 0, 0);
+        const jpg = await new Promise<Blob | null>(r => canvas.toBlob(r, 'image/jpeg', 0.9));
+        if (!jpg) throw new Error('장면 이미지를 만들지 못했습니다.');
+        shots.push([`${hms(t).replaceAll(':', '-')}.jpg`, new Uint8Array(await jpg.arrayBuffer())]);
+      }
+      onProgress(++k / idx.length);
+    }
+  } finally {
+    URL.revokeObjectURL(video.src);
+  }
+  return shots;
+}
+
+// 압축 없는(stored) ZIP. JPEG는 이미 압축돼 있어 다시 압축해도 거의 줄지 않음. 이름은 UTF-8(플래그 0x800).
+// ponytail: ZIP64가 아니라 4GB·65535개까지. 장면 사진으로는 넘을 일이 없음.
+const CRC = Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+const crc32 = (b: Uint8Array) => {
+  let c = ~0;
+  for (const x of b) c = CRC[(c ^ x) & 0xff] ^ (c >>> 8);
+  return ~c >>> 0;
+};
+// [바이트 수(2·4), 값] 목록을 리틀 엔디언으로 씀.
+const le = (fields: [number, number][]) => {
+  const v = new DataView(new ArrayBuffer(fields.reduce((n, [w]) => n + w, 0)));
+  let p = 0;
+  for (const [w, x] of fields) {
+    w === 2 ? v.setUint16(p, x, true) : v.setUint32(p, x, true);
+    p += w;
+  }
+  return v.buffer;
+};
+function zip(files: [string, Uint8Array<ArrayBuffer>][]) {
+  const out: BlobPart[] = [], dir: BlobPart[] = [];
+  let off = 0, dirSize = 0;
+  for (const [name, data] of files) {
+    const n = new TextEncoder().encode(name), crc = crc32(data), len = data.length;
+    // 버전 2.0, UTF-8 이름, 압축 없음, 날짜 1980-01-01(0x21)
+    const common: [number, number][] = [[2, 20], [2, 0x800], [2, 0], [2, 0], [2, 0x21], [4, crc], [4, len], [4, len], [2, n.length], [2, 0]];
+    out.push(le([[4, 0x04034b50], ...common]), n, data);
+    const c = le([[4, 0x02014b50], [2, 20], ...common, [2, 0], [2, 0], [2, 0], [4, 0], [4, off]]);
+    dir.push(c, n);
+    dirSize += c.byteLength + n.length;
+    off += 30 + n.length + len;
+  }
+  return new Blob([...out, ...dir, le([[4, 0x06054b50], [2, 0], [2, 0], [2, files.length], [2, files.length], [4, dirSize], [4, off], [2, 0]])]);
+}
+
+// 장면 캡처 간격(초)을 고름. 10·15·30초 단추나 직접 입력. 마지막 값을 기억함. 취소하면 0.
+async function askEvery() {
+  const last = ((await chrome.storage.local.get('shotEvery')).shotEvery as number) || 30;
+  const d = document.createElement('dialog');
+  d.className = 'modal cmx-dialog';
+  d.innerHTML = `<form method="dialog" class="modal-content">
+    <div class="modal-header"><h5 class="modal-title">장면 캡처</h5></div>
+    <div class="modal-body">
+      <p>몇 초마다 장면을 저장할지 고르세요.<br>사진(JPEG)은 ZIP 파일 하나로 묶어 저장합니다.</p>
+      <div class="cmx-every">
+        ${[10, 15, 30].map(n => `<button type="button" class="btn btn-sm btn-outline-secondary" data-s="${n}">${n}초</button>`).join('')}
+        <input type="text" inputmode="numeric" pattern="[0-9]+" maxlength="4" class="form-control" required aria-label="간격(초)"><span>초마다</span>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button value="" class="btn btn-secondary" formnovalidate>취소</button>
+      <button value="ok" class="btn btn-primary">캡처 시작</button>
+    </div></form>`;
+  d.querySelector('.modal-body')!.setAttribute('style', 'white-space: normal');
+  const input = d.querySelector('input')!;
+  input.value = String(last);
+  d.querySelector('.cmx-every')!.addEventListener('click', e => {
+    const s = (e.target as HTMLElement).dataset.s;
+    if (s) input.value = s;
+  });
+  document.body.append(d);
+  d.showModal();
+  await new Promise(r => d.addEventListener('close', r));
+  d.remove();
+  const every = Math.round(+input.value);
+  if (d.returnValue !== 'ok' || !(every >= 1)) return 0;
+  await chrome.storage.local.set({ shotEvery: every });
+  return every;
 }
 
 // 11. 강의 스크립트(TXT). GitHub용(FULL) 빌드에만 있음 -------------------------------------
@@ -340,14 +462,19 @@ const running = new Set<string>();
 // cmid를 주면(주차 화면·모아보기 표) 그 강의 페이지를 받아 와 영상 주소와 제목을 읽음.
 // 'sub'(자막)는 파일로 저장하지 않고 받아쓴 구간을 onCues로 넘겨 이 강의 화면에 띄움. 마치면 true.
 // 스크립트(TXT·SRT)와 자막은 강의별로 저장한 받아쓰기 하나를 같이 씀. 셋 중 하나를 만들면 나머지는 받아쓰기 없이 바로 됨.
-async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: string, onCues?: (c: Cue[]) => void) {
+// 'zip'은 장면 캡처 사진 묶음.
+type Fmt = 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub' | 'zip';
+async function downloadVod(fmt: Fmt, cmid?: string, onCues?: (c: Cue[]) => void) {
   const href = cmid ? new URL(`/mod/vod/view.php?id=${cmid}`, location.origin).href : location.href;
-  const job = `${fmt === 'mp4' || fmt === 'mp3' ? fmt : 'cues'}:${subKey(href)}`;
-  if (running.has(job)) return void toast(fmt === 'mp4' || fmt === 'mp3' ? '이 강의는 이미 받는 중입니다.' : '이 강의는 이미 받아쓰는 중입니다.', 'warning');
+  const stt = FULL && (fmt === 'txt' || fmt === 'srt' || fmt === 'sub'); // 받아쓰기를 쓰는 형식
+  const job = `${stt ? 'cues' : fmt}:${subKey(href)}`;
+  if (running.has(job)) return void toast(stt ? '이 강의는 이미 받아쓰는 중입니다.' : '이 강의는 이미 받는 중입니다.', 'warning');
   if (!(await notice('vod', '강의 다운로드 안내', VOD_NOTICE))) return;
-  const saved = FULL && fmt !== 'mp4' && fmt !== 'mp3' ? await loadCues(subKey(href)) : undefined;
+  const every = fmt === 'zip' ? await askEvery() : 0;
+  if (fmt === 'zip' && !every) return;
+  const saved = stt ? await loadCues(subKey(href)) : undefined;
   let key = '';
-  if (FULL && fmt !== 'mp4' && fmt !== 'mp3' && !saved) {
+  if (stt && !saved) {
     if (!(await notice('groq', '강의 스크립트 안내', GROQ_NOTICE))) return;
     key = ((await chrome.storage.local.get('groqKey')).groqKey as string) || (await askGroqKey()) || '';
     if (!key) return;
@@ -375,7 +502,7 @@ async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: st
     shown = p;
     // 남은 시간은 지금까지의 속도로 계산하고, 2%가 넘기 전에는 표시하지 않음.
     const left = f > 0.02 ? (((performance.now() - start) / 1000) * (1 - f)) / f : 0;
-    text.textContent = `${fmt === 'sub' ? '자막을' : `${fmt.toUpperCase()} 파일을`} 만드는 중… ${p}%${left ? ` · ${timeLeft(left)} 남음` : ''} (이 탭을 닫지 마세요)`;
+    text.textContent = `${fmt === 'sub' ? '자막을' : fmt === 'zip' ? '장면을 캡처하는 중…' : `${fmt.toUpperCase()} 파일을`}${fmt === 'zip' ? '' : ' 만드는 중…'} ${p}%${left ? ` · ${timeLeft(left)} 남음` : ''} (이 탭을 닫지 마세요)`;
     (bar.firstElementChild as HTMLElement).style.width = `${p}%`;
     bar.setAttribute('aria-valuenow', String(p));
   };
@@ -387,14 +514,19 @@ async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: st
   try {
     await loadLibs();
     const doc = cmid ? new DOMParser().parseFromString(await (await fetch(href, { signal: ctl.signal })).text(), 'text/html') : document;
-    const { urls, seconds } = await segmentUrls(doc);
+    const { urls, durs, seconds } = await segmentUrls(doc);
     ctl.signal.throwIfAborted();
     start = performance.now();
     progress(0);
     const title = vodName(doc);
     head.textContent = title;
     const name = title.replace(/[\\/:*?"<>|]/g, '_');
-    if (FULL && fmt !== 'mp4' && fmt !== 'mp3') { // 스크립트·자막
+    if (fmt === 'zip') {
+      const shots = await toShots(urls, durs, every, ctl.signal, progress);
+      save([zip(shots)], 'application/zip', `${name} 장면 ${every}초.zip`);
+      return true;
+    }
+    if (stt) { // 스크립트·자막
       const cues = saved ?? await toCues(urls, seconds, key, ctl.signal, progress, wait, onCues);
       if (!saved) await chrome.storage.local.set({ [subKey(href)]: cues.map(c => [+c.start.toFixed(2), +c.end.toFixed(2), c.text]) });
       if (fmt === 'sub') {
@@ -465,12 +597,13 @@ function addDownloadMenu(box: Element, cmid?: string) {
     <div class="dropdown-menu dropdown-menu-end show">
       <button type="button" class="dropdown-item" data-fmt="mp4">동영상 (MP4)</button>
       <button type="button" class="dropdown-item" data-fmt="mp3">오디오 (MP3)</button>
+      <button type="button" class="dropdown-item" data-fmt="zip">장면 캡처 (ZIP)</button>
       ${FULL ? `<button type="button" class="dropdown-item" data-fmt="txt">스크립트 (TXT)</button>
       <button type="button" class="dropdown-item" data-fmt="srt">자막 (SRT)</button>` : ''}
     </div>`;
   const hideTip = tooltip(d.querySelector('summary')!, '강의 다운로드');
   d.querySelector('.dropdown-menu')!.addEventListener('click', e => {
-    const fmt = (e.target as Element).closest<HTMLElement>('[data-fmt]')?.dataset.fmt as 'mp4' | 'mp3' | 'txt' | 'srt' | undefined;
+    const fmt = (e.target as Element).closest<HTMLElement>('[data-fmt]')?.dataset.fmt as Fmt | undefined;
     if (!fmt) return;
     d.open = false;
     downloadVod(fmt, cmid);
@@ -766,6 +899,9 @@ export function initVod() {
     /* 여러 개를 받을 때: 사이트 토스트 상자의 16px 간격을 없애고 한 판처럼 이어 붙임. 둥근 모서리는 마지막에만 남김.
        사이트 CSS가 나중에 로드되어 .toast-container > :not(:last-child) 규칙이 이기므로 !important를 씀. */
     .cmx-dl-toast:has(+ .cmx-dl-toast) { margin-bottom: -16px !important; border-bottom-left-radius: 0 !important; border-bottom-right-radius: 0 !important; box-shadow: inset 0 -1px rgba(0, 0, 0, .06); }
+    .cmx-every { display: flex; align-items: center; gap: 8px; }
+    /* 직접 입력 칸을 10·15·30초 단추와 같은 크기로 맞춤. 숫자 칸의 위아래 화살표가 없게 text로 둠. */
+    .cmx-every .btn, .cmx-every input { width: 64px; flex: none; padding: 8px 0; text-align: center; }
     .cmx-dl-title { align-self: stretch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
     .cmx-dl-progress { align-self: stretch; height: 4px; margin-top: 8px; }
     .cmx-dl-progress .progress-bar { background-color: #1181f9; } /* 사이트 기본 막대 색은 주황색 */
