@@ -334,14 +334,17 @@ async function loadLibs() {
 
 const timeLeft = (s: number) => (s < 60 ? `${Math.max(10, Math.ceil(s / 10) * 10)}초` : `약 ${Math.round(s / 60)}분`);
 
-let busy = false;
+// 다운로드는 여러 개를 동시에 돌림. 같은 강의의 같은 작업만 막음.
+// 스크립트·자막은 받아쓰기 하나를 같이 쓰므로 강의마다 하나만 돌게 함(Groq 한도를 두 번 쓰지 않게).
+const running = new Set<string>();
 // cmid를 주면(주차 화면·모아보기 표) 그 강의 페이지를 받아 와 영상 주소와 제목을 읽음.
 // 'sub'(자막)는 파일로 저장하지 않고 받아쓴 구간을 onCues로 넘겨 이 강의 화면에 띄움. 마치면 true.
 // 스크립트(TXT·SRT)와 자막은 강의별로 저장한 받아쓰기 하나를 같이 씀. 셋 중 하나를 만들면 나머지는 받아쓰기 없이 바로 됨.
 async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: string, onCues?: (c: Cue[]) => void) {
-  if (busy) return void toast('이미 다운로드 중입니다.', 'warning');
-  if (!(await notice('vod', '강의 다운로드 안내', VOD_NOTICE))) return;
   const href = cmid ? new URL(`/mod/vod/view.php?id=${cmid}`, location.origin).href : location.href;
+  const job = `${fmt === 'mp4' || fmt === 'mp3' ? fmt : 'cues'}:${subKey(href)}`;
+  if (running.has(job)) return void toast(fmt === 'mp4' || fmt === 'mp3' ? '이 강의는 이미 받는 중입니다.' : '이 강의는 이미 받아쓰는 중입니다.', 'warning');
+  if (!(await notice('vod', '강의 다운로드 안내', VOD_NOTICE))) return;
   const saved = FULL && fmt !== 'mp4' && fmt !== 'mp3' ? await loadCues(subKey(href)) : undefined;
   let key = '';
   if (FULL && fmt !== 'mp4' && fmt !== 'mp3' && !saved) {
@@ -350,7 +353,8 @@ async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: st
     if (!key) return;
   }
   const what = fmt === 'sub' ? '자막 만들기' : '다운로드';
-  busy = true;
+  if (running.has(job)) return; // 안내 창을 보는 사이에 같은 작업이 시작됨
+  running.add(job);
   const ctl = new AbortController();
   // 사이트 토스트에 글자, 그 아래 Bootstrap 진행 막대, 오른쪽 취소 버튼을 배치함.
   const t = toast('', 'guide', 0, b => {
@@ -358,10 +362,10 @@ async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: st
     ctl.abort();
   });
   t.classList.add('cmx-dl-toast');
-  t.querySelector('.toast-text')!.innerHTML = `<span></span>
+  t.querySelector('.toast-text')!.innerHTML = `<b class="cmx-dl-title"></b><span></span>
     <div class="progress cmx-dl-progress" role="progressbar" aria-label="다운로드 진행도" aria-valuemin="0" aria-valuemax="100">
       <div class="progress-bar" style="width: 0%"></div></div>`;
-  const [text, bar] = t.querySelectorAll<HTMLElement>('.toast-text span, .progress');
+  const [head, text, bar] = t.querySelectorAll<HTMLElement>('.cmx-dl-title, .toast-text span, .progress');
   text.textContent = '강의 정보를 불러오는 중…';
 
   let start = 0, shown = -1;
@@ -388,6 +392,7 @@ async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: st
     start = performance.now();
     progress(0);
     const title = vodName(doc);
+    head.textContent = title;
     const name = title.replace(/[\\/:*?"<>|]/g, '_');
     if (FULL && fmt !== 'mp4' && fmt !== 'mp3') { // 스크립트·자막
       const cues = saved ?? await toCues(urls, seconds, key, ctl.signal, progress, wait, onCues);
@@ -408,12 +413,13 @@ async function downloadVod(fmt: 'mp4' | 'mp3' | 'txt' | 'srt' | 'sub', cmid?: st
     save(parts, fmt === 'mp4' ? 'video/mp4' : 'audio/mpeg', `${name}.${fmt}`);
     return true;
   } catch (e) {
-    if (ctl.signal.aborted) toast(`${what}를 취소했습니다.`, 'guide');
-    else toast(`${what}에 실패했습니다: ${(e as Error).message}`, 'danger', 8000);
+    const who = head.textContent ? `${head.textContent}: ` : ''; // 여러 개를 받을 때 어느 강의인지 알 수 있게 함
+    if (ctl.signal.aborted) toast(`${who}${what}를 취소했습니다.`, 'guide');
+    else toast(`${who}${what}에 실패했습니다: ${(e as Error).message}`, 'danger', 8000);
   } finally {
     ctl.abort(); // 실패했을 때 미리 받던 조각 요청과 오디오 디코더를 정리함
     t.remove();
-    busy = false;
+    running.delete(job);
   }
 }
 
@@ -734,7 +740,7 @@ function addSubtitleButton(fs: Element) {
   b.onclick = async () => {
     if (cues.length) return set(!on);
     const ok = await downloadVod('sub', undefined, use);
-    if (!ok && !busy) {
+    if (!ok) {
       cues = [];
       set(false);
     }
@@ -757,6 +763,10 @@ export function initVod() {
     .cmx-vod-dl .dropdown-item { padding-right: 14px; } /* 사이트 항목 여백이 왼쪽 14px, 오른쪽 8px이라 맞춤 */
     /* 다운로드 토스트: 사이트의 .toast-text가 가운데 정렬 가로 배치라 진행 막대를 글자 아래로 쌓음. */
     .cmx-dl-toast .toast-text { flex-direction: column; font-variant-numeric: tabular-nums; }
+    /* 여러 개를 받을 때: 사이트 토스트 상자의 16px 간격을 없애고 한 판처럼 이어 붙임. 둥근 모서리는 마지막에만 남김.
+       사이트 CSS가 나중에 로드되어 .toast-container > :not(:last-child) 규칙이 이기므로 !important를 씀. */
+    .cmx-dl-toast:has(+ .cmx-dl-toast) { margin-bottom: -16px !important; border-bottom-left-radius: 0 !important; border-bottom-right-radius: 0 !important; box-shadow: inset 0 -1px rgba(0, 0, 0, .06); }
+    .cmx-dl-title { align-self: stretch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
     .cmx-dl-progress { align-self: stretch; height: 4px; margin-top: 8px; }
     .cmx-dl-progress .progress-bar { background-color: #1181f9; } /* 사이트 기본 막대 색은 주황색 */
 
